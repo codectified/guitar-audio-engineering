@@ -25,7 +25,8 @@ cd guitar-audio-engineering
 pip install -r requirements.txt
 ```
 
-Double-click **`rig/Guitar Rig.bat`** (or run `python rig/rig.py`). When it starts it measures the noise,
+Double-click **`rig/Guitar Rig.bat`**, or from a terminal run **`rig\rig.cmd`**, which drops you back at the
+prompt when you quit instead of "press any key". When it starts it measures the noise,
 asks you to strum, and picks the guitar input for you. Press `h` for the menu. Keys only work while the
 rig's window is focused.
 
@@ -49,22 +50,25 @@ rig's window is focused.
 | space | looper (drums on): a bar of count-in clicks, then records 4 bars and loops them; the status line shows `bar 2/4 beat 3`. Space again: a count-in just before the loop comes round to bar 1, then one pass recorded on top while the loop keeps going. Space during a count-in/take cancels it. Drums off: record → play → overdub … A USB footswitch that types space/Enter works |
 | `v` / `V` | loop length +/- 1 bar (1–12, then manual) |
 | `a` / `z` / `c` | looper: stop/play from the top / undo last layer / clear |
+| `j` | save the loop to `Music/Guitar Rig Loops`: `… loop.wav` (one pass of the guitar, cut on the bar lines, loops seamlessly) and `… jam.wav` (the loop with the drums/bass it was recorded over, 2+ minutes, to play along to anywhere). 48 kHz / 24-bit |
 | `x` / `q` | restart / quit |
 
 ## Quick start (Mac)
 
-Clone the repo as above, then double-click **`rig/Guitar Rig.command`** (or run it from Terminal). The first
+Clone the repo as above, then run **`rig/rig.sh`** in a terminal (or double-click **`rig/Guitar Rig.command`**). The first
 run sets up a Python environment in `.venv/` (needs Python 3.11+, e.g. `brew install python`). The first time,
 macOS asks to let Terminal use the microphone: say yes, or the rig hears silence.
 
+- **A `rig` command:** add `alias rig="$PWD/rig/rig.sh"` to `~/.zshrc` (run from the repo folder), then type
+  `rig` in any terminal. `q` quits back to your prompt, `x` restarts.
 - **Scarlett Solo:** picked automatically, about 8 ms round trip.
 - **Steinberg UR22mkII:** also picked automatically, about 7 ms. Guitar into input 2 with Hi-Z on, MIX knob on DAW.
 - **Positive Grid Spark GO:** also works (guitar in and sound out over its USB cable). The launcher joins its
   separate input and output into one device, "Spark GO (rig)" (`rig/spark_aggregate.swift`, needs the Xcode
   command line tools), which gets about 8 ms round trip like the Scarlett instead of 35 ms. Put the Spark on a clean preset so you don't hear its amp on top.
-- **Auto-launch:** run `rig/install_watch.sh` once and the rig opens by itself whenever the Spark GO is switched
-  on (`rig/install_watch.sh --remove` undoes it). If the Spark drops out mid-session (switched off, Bluetooth
-  grabbed it), the rig window waits and restarts when it's back.
+- **Auto-launch (optional):** `rig/install_watch.sh` opens a rig window by itself whenever an interface is
+  plugged in or the Spark GO switched on; `rig/install_watch.sh --remove` turns that off. Either way, if the
+  interface drops out mid-session (switched off, Bluetooth grabbed it), the rig waits and restarts when it's back.
 - The rig runs at the interface's own sample rate on a Mac. If a Scarlett is set to 192 kHz in
   Audio MIDI Setup, that works but uses 4x the CPU; 48 kHz is plenty.
 - NAM amp captures need the free **Gateway** plugin (the Mac name for the TONE3000 plugin): the macOS installer

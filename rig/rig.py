@@ -17,6 +17,7 @@ import re
 import shutil
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -33,6 +34,7 @@ import sounddevice as sd
 from pedalboard import (Chorus, Clipping, Compressor, Convolution, Delay, Distortion, Gain, HighpassFilter,
                         HighShelfFilter, LadderFilter, Limiter, LowpassFilter, LowShelfFilter, Mix,
                         NoiseGate, Pedalboard, PeakFilter, Phaser, Reverb, load_plugin)
+from pedalboard.io import AudioFile, StreamResampler
 
 HERE = Path(__file__).parent
 IR_DIR = HERE / "irs"
@@ -1097,6 +1099,17 @@ class Looper:
         self.gain = 0.0
         self.stop_after_record = False
         self.loop_now = 0
+        self.snap = None  # the backing the loop was recorded over (for saving it with the drums)
+
+    def snapshot(self, backing, m0):
+        """Remember the groove, tempo and exactly where in the pattern music time m0 falls. Cheap: audio thread."""
+        if not backing.active:
+            return None
+        step_len = SR * 60 / backing.bpm / backing.groove()[0]
+        back = int(round((backing.next_step - m0) / step_len))  # steps between m0 and the next one due
+        return dict(style=backing.style, song=backing.song, bass=backing.bass, key=backing.key, bpm=backing.bpm,
+                    level_db=backing.level_db, step=backing.step - back,
+                    phase=backing.next_step - back * step_len - m0)  # that step's exact time, from m0 (< 1 sample)
 
     def press(self, cmd):
         self.commands.append(cmd)
@@ -1189,6 +1202,7 @@ class Looper:
         if cmd == "loop":
             if s == "empty":
                 self.m0, self.m1, self.state = int(self.quantize_start(now, backing)), None, "recording"
+                self.snap = self.snapshot(backing, self.m0)
             elif s == "recording":
                 self.m1 = self.quantize_end(now, backing)
             elif s == "playing":
@@ -1275,6 +1289,7 @@ class Looper:
                     self.clear()  # recording reads the history from m0 on, so starting a block late loses nothing
                     self.m0, self.m1, self.state, self.auto_take = take["m0"], take["m1"], "recording", True
                     self.period, self.bars = take["bars"] * take["bar"], take["bars"]
+                    self.snap = self.snapshot(backing, self.m0)
 
         if self.state == "recording":
             if self.m1 is None and now - self.m0 >= self.MAX_S * SR:
@@ -1360,6 +1375,57 @@ class Looper:
         """v / V: 1..12 bars, with manual after 12 (and before 1)."""
         order = list(range(1, self.MAX_BARS + 1)) + [0]
         self.auto_bars = order[(order.index(self.auto_bars) + step) % len(order)]
+
+
+LOOPS_DIR = Path.home() / "Music" / "Guitar Rig Loops"
+SAVE_SR = 48000  # files are written at 48 kHz / 24-bit whatever the interface runs at (192 kHz files are huge)
+JAM_S = 120  # the jam track repeats the loop for at least this long
+
+
+def save_loop(looper, folder=LOOPS_DIR):
+    """Write the current loop to two files and return their paths:
+      '... loop.wav' - one pass of the guitar alone, cut exactly on the bar lines (loops seamlessly in a DAW
+                       or a looper app)
+      '... jam.wav'  - the loop with the drums/bass it was recorded over, repeated for 2+ minutes, to play
+                       along to anywhere
+    Runs on the main thread (or its own): it renders the backing offline with a fresh Backing."""
+    mix, period, snap = looper.mix, looper.period, looper.snap
+    if mix is None or not period:
+        return None
+    mix = mix.copy()  # an overdub may still be writing into it
+    n = len(mix)
+    reps = max(2, int(np.ceil(JAM_S * SR / period)))
+    t = np.arange(int(round(reps * period)))
+    guitar = mix[np.minimum((t % period).astype(np.int64), n - 1)]  # same mapping as playback: no drift
+    jam, name = guitar.copy(), "loop"
+    if snap:
+        b = Backing()
+        b.style, b.song, b.bass, b.key, b.bpm = snap["style"], snap["song"], snap["bass"], snap["key"], snap["bpm"]
+        b.prepare()
+        b.pos, b.next_step, b.step = 0, snap["phase"], snap["step"]  # the loop's first sample = that step
+        block = 4096
+        drums = np.concatenate([b(block) for _ in range(len(t) // block + 1)])[:len(t)]
+        jam += drums * 10 ** (snap["level_db"] / 20)
+        name = f"{b.describe().strip()} {looper.bars} bar{'s' if looper.bars != 1 else ''}"
+    else:
+        name = f"{period / SR:.1f}s"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = folder / f"{time.strftime('%Y-%m-%d %H%M%S')} {name}".replace("/", "-")
+    paths = []
+    for audio, suffix in ((mix[:int(round(period))], "loop"), (jam, "jam")):
+        audio = audio[np.newaxis, :].astype(np.float32)
+        peak = float(np.abs(audio).max())
+        if peak > 0.97:  # the rig's limiter would have caught this live; keep the file from clipping
+            audio *= 0.97 / peak
+        out_sr = SAVE_SR if SR > SAVE_SR else SR
+        if out_sr != SR:
+            r = StreamResampler(SR, out_sr, 1)
+            audio = np.concatenate([r.process(audio), r.process(None)], axis=1)
+        path = Path(f"{stem} {suffix}.wav")
+        with AudioFile(str(path), "w", out_sr, 1, bit_depth=24) as f:
+            f.write(audio)
+        paths.append(path)
+    return paths
 
 
 class Rig:
@@ -1583,6 +1649,8 @@ def menu(rig):
         "   a      stop / play again from the top",
         "   z      undo the last layer",
         "   c      clear the loop",
+        "   j      save the loop: a seamless one-pass loop.wav + a 2-minute jam.wav with the drums,",
+        "          in Music/Guitar Rig Loops",
         section("OTHER"),
         "   h      show this menu again",
         "   x      restart (picks up new presets and code changes, keeps your input)",
@@ -1757,6 +1825,7 @@ def main():
         rig.looper.latency = int(round((stream.latency[0] + stream.latency[1]) * SR))
         rig.last_callback = time.time()  # the watchdog starts counting once the stream is running
         readings = []
+        messages = []  # lines to print above the status line (from the loop saver's thread)
         tuning = 0
         scale = None  # index into SCALES while the scale trainer is on
         root = None
@@ -1873,6 +1942,17 @@ def main():
                     rig.looper.press("undo")
                 elif k == "c":
                     rig.looper.press("clear")
+                elif k == "j":
+                    def save(lp=rig.looper):  # its own thread: rendering 2 minutes of drums takes a moment
+                        try:
+                            paths = save_loop(lp)
+                            messages.append(f"Saved {paths[1].name}\n      and {paths[0].name}\n      in {paths[0].parent}"
+                                            if paths else "Nothing to save yet: record a loop first (space).")
+                        except Exception as e:
+                            messages.append(f"Couldn't save the loop: {e}")
+                            log(f"save_loop failed: {e!r}")
+                    messages.append("Saving the loop...")
+                    threading.Thread(target=save, daemon=True).start()
                 elif k == "v":
                     lp = rig.looper
                     lp.change_bars(-1 if shifted else 1)
@@ -1885,6 +1965,10 @@ def main():
                 elif k in ";'":
                     rig.backing.level_db = float(np.clip(rig.backing.level_db + (3 if k == "'" else -3), -30, 12))
             rig.looper.maintain()
+            while messages:
+                sys.stdout.write("\r\x1b[K")
+                print(messages.pop(0))
+                globals()["_announce_rows"] = 0
             if rig.tuner or rig.listen:
                 freq = detect_pitch(rig.tuner_buf.astype(np.float64), SR)
                 readings = (readings + [freq])[-5:] if freq else []

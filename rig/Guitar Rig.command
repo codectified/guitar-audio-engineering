@@ -34,4 +34,4 @@ while true; do
         sleep 5  # gives Core Audio a moment, and keeps retries slow while the Spark's USB audio is stalled
     else break; fi
 done
-read -p "Press Enter to close."
+[ -n "$RIG_NO_PAUSE" ] || read -p "Press Enter to close."  # rig.sh: back to your prompt
