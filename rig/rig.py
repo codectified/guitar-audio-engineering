@@ -848,6 +848,7 @@ class Backing:
 
     def __init__(self):
         self.style = None  # index into STYLES, None = drums off
+        self.paused = None  # (style, song, bass) while stopped with a; None = not stopped
         self.song = None  # index into SONGS, None = no song (overrides style/bass/key while on)
         self.chord = ""  # chord the song is on right now, for the status line
         self.bass = False
@@ -907,12 +908,31 @@ class Backing:
             parts.append(f"bass {self.KEYS[self.key][0]}")
         return f"{' + '.join(parts)} {self.bpm}bpm" if parts else ""
 
+    def describe_status(self):
+        """For the status line: what's playing, or that it's stopped."""
+        if self.paused is not None:
+            return "■ STOPPED (a = play)"
+        return self.describe() if self.active else ""
+
     def restart(self):
         """Start the pattern from beat 1 at the next block."""
         self.step, self.next_step = 0, float(self.pos)
 
+    def pause(self):
+        """a: everything stops (ringing hits finish); resume() brings back the same groove from beat 1."""
+        if self.paused is None:
+            self.paused = (self.style, self.song, self.bass)
+            self.style, self.song, self.bass = None, None, False
+
+    def resume(self, restart=True):
+        if self.paused is not None:
+            (self.style, self.song, self.bass), self.paused = self.paused, None
+            if restart:
+                self.restart()
+
     def next_style(self, step=1):
         """b: next groove, B (step -1): previous; off sits between the last and the first."""
+        self.resume(restart=False)  # while stopped: carry on from the groove you stopped on
         if self.song is not None:  # leaving the song: start the drum styles from the top
             self.song, self.style, self.bass = None, None, False
         order = [None] + list(range(len(self.STYLES)))
@@ -920,6 +940,7 @@ class Backing:
         self.restart()
 
     def next_song(self):
+        self.paused = None
         self.song = 0 if self.song is None else (self.song + 1 if self.song + 1 < len(self.SONGS) else None)
         self.bass = self.song is not None  # songs come with their bass line; k still turns it off
         if self.song is not None:
@@ -954,6 +975,7 @@ class Backing:
                 self.bass_note(self.hz(40 + (pc - 4) % 12 + semis), int(length * step_len * 0.92))
 
     def toggle_bass(self):
+        self.resume(restart=False)
         self.bass = not self.bass
         if self.style is None:
             self.restart()
@@ -1231,6 +1253,22 @@ class Looper:
                 if s == "overdub":
                     self.od_off = now + self.latency
                 self.state = "stopped"
+        elif cmd == "halt":  # a: the whole beat stops; takes in progress are dropped, an overdub keeps what it has
+            if self.take:
+                if self.take["kind"] == "new":
+                    self.take = None
+                elif not self.cancel_layer():
+                    return False
+            s = self.state
+            if s == "recording":
+                self.clear()
+            elif s == "overdub":
+                self.od_off, self.state = now + self.latency, "stopped"
+            elif s == "playing":
+                self.state = "stopped"
+        elif cmd == "resume":  # a again: from the top, on the drums' bar 1 (they restart this same block)
+            if s == "stopped":
+                self.restart(now, backing)
         elif cmd == "undo":
             if self.undo_layer is not None:
                 return False
@@ -1454,6 +1492,7 @@ class Rig:
         self.pre = {k: stage() for k, stage in PRE_STAGES.items()}
         self.backing = Backing()
         self.looper = Looper()
+        self.transport = collections.deque()  # a presses, handled at the start of the next audio block
         self.in_peak = 0.0
         self.out_peak = 0.0
         self.xruns = 0
@@ -1511,6 +1550,14 @@ class Rig:
             self.worst_ms = max(self.worst_ms, (time.perf_counter() - started) * 1000)
 
     def _process(self, indata, outdata, frames):
+        while self.transport:  # a: stop / play the beat (drums, bass, loop) together
+            self.transport.popleft()
+            if self.backing.paused is None:
+                self.backing.pause()
+                self.looper.press("halt")
+            else:
+                self.backing.resume()  # beat 1 lands at this block's first sample...
+                self.looper.press("resume")  # ...and so does the loop's top (it runs later in this block)
         raw = indata[:, self.input_channel].astype(np.float32)
         if self.tuner or self.listen:
             self.tuner_buf = np.concatenate((self.tuner_buf[frames:], raw))
@@ -1646,7 +1693,8 @@ def menu(rig):
         "          space during a count-in or a take cancels it. Drums off: record -> play -> overdub ...",
         "          A USB footswitch that types space or Enter works too",
         "   v / V  loop length +/- 1 bar: 1 ... 12 bars, then manual",
-        "   a      stop / play again from the top",
+        "   a      stop / play the beat: drums, bass and loop together; again = all back from bar 1",
+        "   A      (shift) stop / play just the loop, the drums keep going",
         "   z      undo the last layer",
         "   c      clear the loop",
         "   j      save the loop: a seamless one-pass loop.wav + a 2-minute jam.wav with the drums,",
@@ -1862,7 +1910,7 @@ def main():
                     + "; ".join(d["name"] for d in sd.query_devices()))
                 return DEVICE_LOST_EXIT
             for k in pressed():
-                shifted = k in "BV"  # B / V step backwards; everything else ignores case (caps lock)
+                shifted = k in "BVA"  # B / V step backwards, A stops just the loop; else case is ignored
                 k = k.lower()
                 if k == "q":
                     print()
@@ -1937,7 +1985,10 @@ def main():
                 elif k in " \n\r":
                     rig.looper.press("loop")
                 elif k == "a":
-                    rig.looper.press("stop")
+                    if shifted:
+                        rig.looper.press("stop")  # just the loop; the drums keep going
+                    else:
+                        rig.transport.append("toggle")
                 elif k == "z":
                     rig.looper.press("undo")
                 elif k == "c":
@@ -1980,7 +2031,7 @@ def main():
             else:
                 pedals = " ".join(f for f, on in ((f"wah:{rig.wah.sensitivity}", rig.wah.on), ("SUS", rig.sustain_on), ("RAT", rig.rat_on)) if on)
                 flag = "MUTED" if rig.muted else pedals
-                beat = f"♪ {rig.backing.describe()}  " if rig.backing.active else ""
+                beat = f"♪ {rig.backing.describe_status()}  " if rig.backing.active or rig.backing.paused else ""
                 if rig.looper.state != "empty":
                     beat += rig.looper.describe() + "  "
                 status = (f"\r[{PRESETS[rig.current][0]:<12}] {beat}in{rig.input_channel + 1} {meter(rig.in_peak)} "

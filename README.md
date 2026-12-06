@@ -49,7 +49,8 @@ rig's window is focused.
 | `p` | song backing: drums + bass + chords (Comfortably Numb outro solo, Bm, 63 BPM) / off |
 | space | looper (drums on): a bar of count-in clicks, then records 4 bars and loops them; the status line shows `bar 2/4 beat 3`. Space again: a count-in just before the loop comes round to bar 1, then one pass recorded on top while the loop keeps going. Space during a count-in/take cancels it. Drums off: record → play → overdub … A USB footswitch that types space/Enter works |
 | `v` / `V` | loop length +/- 1 bar (1–12, then manual) |
-| `a` / `z` / `c` | looper: stop/play from the top / undo last layer / clear |
+| `a` | stop / play the beat: drums, bass and loop stop together; press again and they all come back from bar 1, in sync. **Shift+A** stops/plays just the loop |
+| `z` / `c` | looper: undo last layer / clear |
 | `j` | save the loop to `Music/Guitar Rig Loops`: `… loop.wav` (one pass of the guitar, cut on the bar lines, loops seamlessly) and `… jam.wav` (the loop with the drums/bass it was recorded over, 2+ minutes, to play along to anywhere). 48 kHz / 24-bit |
 | `x` / `q` | restart / quit |
 
