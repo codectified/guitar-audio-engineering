@@ -799,6 +799,65 @@ class Octaver:
 PRE_STAGES = {"o": Octaver}
 
 
+class Drone:
+    """y: a held drone to play over (maqams, ragas, modal jams), like a tanpura or a harmonium with one chord
+    held down: the root an octave below, the root, the fifth and the octave, each voice two slightly detuned
+    reeds that swell slowly on their own. Y: up a semitone. Synthesized a block at a time (no samples)."""
+    VOICES = ((-12, 0.6), (0, 1.0), (7, 0.4), (12, 0.3))  # (semitones from the root, level)
+    HARMONICS = ((1, 1.0), (2, 0.5), (3, 0.33), (4, 0.2), (5, 0.12), (6, 0.07))  # reedy, but soft on top
+    FADE_S = 0.25
+
+    def __init__(self):
+        self.on = False
+        self.note = self.want = 2  # pitch class, 0 = C; D to start
+        self.gain = 0.0
+        self.t = 0  # samples played, for the swells
+        self.build()
+
+    def build(self):
+        freqs, amps, voice = [], [], []
+        root = 440.0 * 2 ** ((48 + self.note - 69) / 12)  # C3..B3
+        for v, (semis, level) in enumerate(self.VOICES):
+            for detune in (0.9985, 1.0015):  # the two reeds beat gently against each other
+                for h, a in self.HARMONICS:
+                    freqs.append(root * 2 ** (semis / 12) * detune * h)
+                    amps.append(level * a)
+                    voice.append(v)
+        self.freqs = np.array(freqs)
+        self.amps = np.array(amps)
+        self.voice = np.array(voice)
+        self.phase = np.random.default_rng(self.note).uniform(0, 2 * np.pi, len(freqs))
+
+    def name(self):
+        return NOTE_NAMES[self.want]
+
+    def toggle(self):
+        self.on = not self.on
+
+    def next_note(self):
+        self.want = (self.want + 1) % 12
+        self.on = True
+
+    def __call__(self, frames):
+        playing_want = self.on and self.note == self.want
+        if self.gain == 0 and not playing_want:
+            if self.note != self.want:  # faded out: change note, then fade back in
+                self.note = self.want
+                self.build()
+            return np.zeros(frames, np.float32)
+        step = frames / (self.FADE_S * SR) * (1 if playing_want else -1)
+        ramp = np.clip(self.gain + np.arange(1, frames + 1) / frames * step, 0, 1)
+        self.gain = float(ramp[-1])
+        n = np.arange(frames)
+        sec = self.t / SR
+        swell = 1 + 0.15 * np.sin(2 * np.pi * sec * np.array([0.07, 0.11, 0.13, 0.17]) + np.arange(4))
+        w = 2 * np.pi * self.freqs / SR
+        tone = (self.amps * swell[self.voice]) @ np.sin(self.phase[:, None] + w[:, None] * n)
+        self.phase = (self.phase + w * frames) % (2 * np.pi)
+        self.t += frames
+        return (0.025 * tone * ramp).astype(np.float32)
+
+
 class Backing:
     """Practice backing: a drum machine and a 12-bar blues bass line, synthesized (no sample files) and mixed
     into the output. Patterns: one character per step, X = accent, x = hit, o = ghost note, . = rest; spaces
@@ -1084,11 +1143,18 @@ class Looper:
     rounded, so it never drifts against the drums however long it runs.
 
     Without the drums, space is a manual looper: record -> play -> overdub -> play... (the first loop sets
-    the length). Each overdub is a separate layer, so undo takes off the last one."""
+    the length). Each overdub is a separate layer, so undo takes off the last one.
+
+    Catch mode (i): no record button at all. The first sound you make (a tap on the body, a note) starts an
+    N-bar loop (2 by default) on the tempo, or on the drums' bar line if they're on, and every sound after it
+    is written into the loop where you played it, as its own layer: a burst starts a moment before the input
+    got loud and ends once it's been quiet for a bit, so silence (and hiss) never piles up. i or space stops
+    catching and leaves the loop playing, to solo over it."""
     MAX_S = 75  # longest loop: 12 bars at the slowest tempo (40 BPM) is 72 s
     FADE_S = 0.01  # start/stop fades, so it doesn't click
     LATE_PRESS = 1 / 8  # a press up to an eighth of a bar after beat 1 still counts as on beat 1
     MAX_BARS = 12
+    MAX_UNDO = 16  # layers kept apart for z; catch mode makes one per sound, and each is a whole loop of memory
 
     def __init__(self):
         self.history = np.zeros(int((self.MAX_S + 10) * SR), np.float32)  # the guitar, always, newest last
@@ -1098,6 +1164,11 @@ class Looper:
         self.auto_bars = 4  # 0 = manual
         self.gen = 0  # bumped whenever the loop is thrown away, so a stale offer from maintain() is ignored
         self.offer = None  # (gen, kind, ...): an array maintain() made, for the callback to adopt
+        # Catch mode (i): no record button. Every sound you make goes into the loop where you played it
+        self.catch = False
+        self.catch_bars = 2
+        self.level = 0.0  # peak of the guitar input this block (before the amp), set by the Rig
+        self.catch_db = -45.0  # what counts as a sound; set from the noise floor at startup
         self.clear()
 
     def clear(self):
@@ -1122,6 +1193,8 @@ class Looper:
         self.stop_after_record = False
         self.loop_now = 0
         self.snap = None  # the backing the loop was recorded over (for saving it with the drums)
+        self.bursting = False  # catch mode: the layer being written is a burst of sound, closed by silence
+        self.catch_last = 0  # catch mode: callback time the input was last loud
 
     def snapshot(self, backing, m0):
         """Remember the groove, tempo and exactly where in the pattern music time m0 falls. Cheap: audio thread."""
@@ -1198,6 +1271,18 @@ class Looper:
     def run(self, cmd, now, backing):
         """Returns False to try again next block (waiting on maintain())."""
         s = self.state
+        if cmd == "catch" or cmd == "loop" and self.catch:  # i on/off; space while catching = stop catching
+            if self.catch:
+                self.catch = False
+                if self.bursting:
+                    self.od_off = now  # the burst so far stays in the loop
+                if s == "empty":
+                    self.clear()
+            elif s in ("empty", "playing", "stopped") and not self.take:
+                self.catch = True
+                if s == "stopped":
+                    self.restart(now, backing)
+            return True
         if cmd == "loop" and self.auto_bars and backing.active:
             # pressed again during a count-in or a take: cancel it (a layer goes, the loop keeps playing)
             if self.take and self.take["kind"] == "dub" or s == "overdub":
@@ -1274,6 +1359,7 @@ class Looper:
                 return False
             if self.layer is not None:  # the overdub in progress (or still finishing) goes
                 self.undo_layer, self.layer, self.od_on, self.od_off = self.layer, None, None, None
+                self.bursting = False
                 if s == "overdub":
                     self.state = "playing"
             elif self.layers:
@@ -1329,6 +1415,11 @@ class Looper:
                     self.period, self.bars = take["bars"] * take["bar"], take["bars"]
                     self.snap = self.snapshot(backing, self.m0)
 
+        if self.bursting and self.od_off is None and (self.state != "playing" or not self.catch):
+            self.od_off = now  # stopped or catch turned off: the burst so far stays in the loop
+        elif self.catch and not self.take:
+            self.catch_step(now, frames, backing)
+
         if self.state == "recording":
             if self.m1 is None and now - self.m0 >= self.MAX_S * SR:
                 self.m1 = self.quantize_end(now, backing)
@@ -1360,8 +1451,8 @@ class Looper:
                 self.layer[pos] += y[write]
                 mix[pos] += y[write]
             if self.od_off is not None and now + frames >= self.od_off:
-                self.layers.append(self.layer)
-                self.layer, self.od_on, self.od_off = None, None, None
+                self.layers = self.layers[-(self.MAX_UNDO - 1):] + [self.layer]  # older ones stay in the mix
+                self.layer, self.od_on, self.od_off, self.bursting = None, None, None, False
                 if self.state == "overdub":
                     self.state = "playing"
 
@@ -1376,6 +1467,49 @@ class Looper:
         out = np.where(t >= self.m0, sound, 0) * ramp * 10 ** (self.level_db / 20)  # a restart waits for beat 1
         return out.astype(np.float32)
 
+    CATCH_PRE_S = 0.015  # a burst starts this long before the input got loud, so the attack isn't clipped
+    CATCH_HOLD_S = 0.35  # and ends once it's been quiet this long (the ring-out and reverb tail stay in)
+
+    def catch_step(self, now, frames, backing):
+        """Catch mode, every block: a sound starts a burst that is written into the loop (as its own layer, so
+        z takes off just that) until things go quiet. The first sound of all starts the loop."""
+        loud = self.level > 10 ** (self.catch_db / 20)
+        if self.bursting:
+            if loud:
+                self.catch_last = now + frames
+            # close on silence, or before the burst runs all the way round the loop onto its own start
+            if now - self.catch_last > self.CATCH_HOLD_S * SR or now + 2 * frames - self.od_on >= self.period:
+                self.od_off = now + frames
+            return
+        if not loud or self.state not in ("empty", "playing") or self.layer is not None \
+                or self.undo_layer is not None:
+            return
+        on = now - int(self.CATCH_PRE_S * SR)  # callback time the burst starts writing from
+        if self.state == "empty":
+            heard = on - self.latency  # music time of the first sound
+            grid = self.bar_grid(backing)
+            if grid:  # drums on: the loop starts on the bar line before the first sound, so it's on the beat
+                nxt, bar = grid
+                m0 = nxt - bar * np.ceil((nxt - heard) / bar)
+            else:  # no drums: the loop starts on the first sound and is N bars long at the tempo (, / .)
+                bar, m0 = SR * 60 / backing.bpm * 4, heard
+            self.clear()
+            self.m0, self.bars = int(np.floor(m0)), self.catch_bars
+            self.period = self.bars * bar
+            self.length = int(np.ceil(self.period))
+            self.mix = np.zeros(self.length, np.float32)
+            self.state = "playing"
+            self.snap = self.snapshot(backing, self.m0)
+        layer = self.spare if self.spare is not None else np.zeros(self.length, np.float32)
+        self.layer, self.spare, self.bursting = layer, None, True
+        self.od_on, self.od_off, self.catch_last = on, None, now + frames
+        # the pre-roll is already in the history; this block's own samples are written by the overdub code
+        t = np.arange(on, now)
+        pos = self.loop_pos(t - self.latency)
+        back = self.history[t % len(self.history)]
+        layer[pos] += back
+        self.mix[pos] += back
+
     def where(self, t, bar, bars):
         """'bar 2/4 beat 3' for music time t in a phrase of `bars` bars starting at self.m0."""
         into = max(0.0, (t - self.m0) % (bar * bars))
@@ -1389,6 +1523,11 @@ class Looper:
             if now < take["start"]:
                 return f"◌ {what} in {int(np.ceil((take['start'] - now) / take['bar']))} bar(s)"
             return f"◌ COUNT-IN {4 - int(4 * (now - take['start']) / take['bar'])} ▸ {what}"
+        if self.catch:
+            if self.state == "empty":
+                return f"◉ CATCH {self.catch_bars} bar{'s' if self.catch_bars > 1 else ''}: play anything"
+            mark = "●" if self.bursting else "◉"
+            return f"{mark} CATCH {self.where(now, self.period / self.bars, self.bars)}"
         if self.state == "empty":
             return ""
         if self.state == "recording":
@@ -1404,13 +1543,19 @@ class Looper:
         return f"{word} {self.length / SR:.1f}s{layers}"
 
     def mode(self):
+        if self.catch:
+            return (f"Catch looper: {self.catch_bars} bar{'s' if self.catch_bars > 1 else ''} (every sound you make "
+                    "loops; the length applies to the next loop, after c)")
         if not self.auto_bars:
             return "Looper: manual (space = record / play / overdub)"
         return (f"Looper: {self.auto_bars} bar{'s' if self.auto_bars > 1 else ''} "
                 "(space = count in + record; again = count in + layer on top; needs the drums on)")
 
     def change_bars(self, step):
-        """v / V: 1..12 bars, with manual after 12 (and before 1)."""
+        """v / V: 1..12 bars, with manual after 12 (and before 1). Catch mode: 1..12."""
+        if self.catch:
+            self.catch_bars = (self.catch_bars - 1 + step) % self.MAX_BARS + 1
+            return
         order = list(range(1, self.MAX_BARS + 1)) + [0]
         self.auto_bars = order[(order.index(self.auto_bars) + step) % len(order)]
 
@@ -1492,6 +1637,7 @@ class Rig:
         self.pre = {k: stage() for k, stage in PRE_STAGES.items()}
         self.backing = Backing()
         self.looper = Looper()
+        self.drone = Drone()
         self.transport = collections.deque()  # a presses, handled at the start of the next audio block
         self.in_peak = 0.0
         self.out_peak = 0.0
@@ -1563,7 +1709,8 @@ class Rig:
             self.tuner_buf = np.concatenate((self.tuner_buf[frames:], raw))
         x = raw * 10 ** (self.input_trim_db / 20)
         x = self.input_hpf(x[np.newaxis, :], SR, reset=False)
-        self.in_peak = max(self.in_peak * 0.9, float(np.abs(x).max()))
+        self.looper.level = float(np.abs(x).max())  # catch mode listens to this
+        self.in_peak = max(self.in_peak * 0.9, self.looper.level)
         x = self.wah(x)
         if self.sustain_on:
             x = self.sustain(x, SR, reset=False)
@@ -1581,6 +1728,7 @@ class Rig:
         y = y + self.looper(y[0], self.backing.pos, self.backing)  # before the backing moves its clock on
         y = y * 10 ** (self.master_db / 20)
         drums = self.backing(frames)  # runs even when off, so ringing hits finish instead of cutting out
+        drums += self.drone(frames)  # the drone sits with the backing (same volume keys), but a doesn't stop it
         y = y + drums * 10 ** ((self.master_db + self.backing.level_db) / 20)
         y = self.limiter(y, SR, reset=False)[0]
         self.out_peak = max(self.out_peak * 0.9, float(np.abs(y).max()))
@@ -1656,17 +1804,50 @@ def chain_lines(chain, indent):
             f"{indent}pedals {chain['pedals']:<57} fx   {chain['fx']}"]
 
 
+# The tones on a map, for the menu: (row, column, key). Left to right is gain, measured (energy that isn't the
+# notes you played, through each preset); top to bottom is bright to warm, by how each one is set up (Tele
+# bridge pickup at the top, Clapton's tone knob on 0 at the bottom).
+TONE_MAP = [
+    (0, 22, "7"), (0, 46, "f"), (0, 74, "o"),
+    (1, 8, "9"), (1, 28, "6"),
+    (2, 0, "0"), (2, 38, "1"), (2, 52, "4"), (2, 70, "2"),
+    (3, 4, "5"), (3, 26, "d"), (3, 58, "8"),
+    (4, 66, "3"),
+]
+TONE_MAP_NOTES = {"3": " (woman tone)"}
+
+
+def tone_map(current):
+    """The presets placed by gain and brightness; each point is the key to press. The current one is
+    highlighted."""
+    rows = [[] for _ in range(5)]
+    for row, col, k in TONE_MAP:
+        rows[row].append((col, k))
+    side = ["bright", "", "", "", "warm"]
+    out = ["          clean ─────────────── crunch ─────────────── driven ───────────────── fuzz"]
+    for r, items in enumerate(rows):
+        line, used = "", 0
+        for col, k in sorted(items):
+            label = f"{k} {PRESETS[k][0]}{TONE_MAP_NOTES.get(k, '')}"
+            styled = f"\x1b[7m {label} \x1b[0m" if k == current else f" \x1b[1m{k}\x1b[0m{label[1:]} "
+            line += " " * max(0, col - used) + styled
+            used = max(col, used) + len(label) + 2
+        out.append(f"  {side[r]:>6} │{line}")
+    return out
+
+
 def menu(rig):
-    lines = ["", "═" * WIDTH, "GUITAR RIG".center(WIDTH), "═" * WIDTH, section("TONES")]
-    for k in [*sorted(k for k in PRESETS if k != "0"), "0"]:
-        lines.append(f"   {k}  {PRESETS[k][0]:<14}{CHAIN_INFO[k][0]}")
-        lines += chain_lines(rig.chains[k], " " * 20)
+    lines = ["", "═" * WIDTH, "GUITAR RIG".center(WIDTH), "═" * WIDTH,
+             section("TONES: press the key on the map"), *tone_map(rig.current),
+             "",
+             "   pedals, in front of any tone:  g RAT   u sustain   w auto-wah (e = how touchy)   [ / ] drive",
+             "   (picking a tone prints its whole chain: amp, cab, pedals, effects)"]
     lines += [
         section("PLAYING"),
         "   [ / ]  input trim -/+ 3 dB (more = more drive)",
         "   - / +  master volume -/+ 3 dB",
         "   m      mute / unmute  (hit this if it ever starts howling)",
-        "   i      swap input channel (auto-detected at startup by strumming)",
+        "   I      (shift) swap input channel (auto-detected at startup by strumming)",
         "   w      auto-wah on/off: an envelope filter in front of the amp (pick harder = more quack)",
         "   g      ProCo RAT distortion on/off, in front of any preset (f has one built in)",
         "   u      sustain (compressor pedal) on/off: notes ring on longer, in front of any preset",
@@ -1687,6 +1868,8 @@ def menu(rig):
         "   l      bass key: E / A / G / C / D",
         "   ; / '  backing volume -/+ 3 dB",
         "   p      song backing: drums + bass + chords (Comfortably Numb outro solo, Bm 63 BPM) / off",
+        "   y      drone on/off: root, fifth and octave held like a tanpura (starts on D)",
+        "   Y      (shift) drone up a semitone: D, D#, E ...",
         section("LOOPER"),
         "   space  (drums on) a bar of count-in clicks, then records 4 bars and loops them, forever",
         "          space again: count-in just before the loop's bar 1, then one pass recorded on top",
@@ -1695,6 +1878,9 @@ def menu(rig):
         "   v / V  loop length +/- 1 bar: 1 ... 12 bars, then manual",
         "   a      stop / play the beat: drums, bass and loop together; again = all back from bar 1",
         "   A      (shift) stop / play just the loop, the drums keep going",
+        "   i      catch looper on/off: no record button, every sound you make (a tap, a lick) loops,",
+        "          2 bars on the tempo (, / .) or on the drums; v / V sets 1-12 bars. i or space = stop",
+        "          catching (the loop keeps playing), z = take off the last sound, c = start over",
         "   z      undo the last layer",
         "   c      clear the loop",
         "   j      save the loop: a seamless one-pass loop.wav + a 2-minute jam.wav with the drums,",
@@ -1840,6 +2026,8 @@ def main():
 
     rig = Rig(input_channel=channel)
     gate_db = rig.set_gate_floor(noise_db[channel])
+    # catch mode: a sound is anything well clear of the hiss (peaks, so higher than the RMS noise floor)
+    rig.looper.catch_db = float(np.clip(noise_db[channel] + 24, -50, -32))
     print(f"Noise floor {noise_db[channel]:.0f} dBFS -> gates set to at least {gate_db:.0f} dBFS")
     if noise_db[channel] + 8 > GATE_FLOOR_MAX_DB:
         print(f"  That's loud for hiss - were the strings ringing? Gates capped at {GATE_FLOOR_MAX_DB} dBFS. "
@@ -1910,7 +2098,7 @@ def main():
                     + "; ".join(d["name"] for d in sd.query_devices()))
                 return DEVICE_LOST_EXIT
             for k in pressed():
-                shifted = k in "BVA"  # B / V step backwards, A stops just the loop; else case is ignored
+                shifted = k in "BVAIY"  # B / V step backwards, A stops just the loop, ...; else case is ignored
                 k = k.lower()
                 if k == "q":
                     print()
@@ -1960,8 +2148,22 @@ def main():
                     rig.master_db = min(rig.master_db + 3, 6)
                 elif k == "m":
                     rig.muted = not rig.muted
-                elif k == "i" and n_in == 2:
-                    rig.input_channel = 1 - rig.input_channel
+                elif k == "i" and shifted:
+                    if n_in == 2:
+                        rig.input_channel = 1 - rig.input_channel
+                elif k == "i":
+                    lp = rig.looper
+                    was_on = lp.catch
+                    lp.press("catch")
+                    sys.stdout.write("\r\x1b[K")
+                    print("Catch looper " + ("off (the loop keeps playing)" if was_on else
+                                             f"on, {lp.catch_bars} bars: every sound you make loops. i or space = stop catching"))
+                    globals()["_announce_rows"] = 0
+                elif k == "y":
+                    if shifted:
+                        rig.drone.next_note()
+                    else:
+                        rig.drone.toggle()
                 elif k == "w":
                     rig.wah.toggle()
                 elif k == "g":
@@ -2032,7 +2234,9 @@ def main():
                 pedals = " ".join(f for f, on in ((f"wah:{rig.wah.sensitivity}", rig.wah.on), ("SUS", rig.sustain_on), ("RAT", rig.rat_on)) if on)
                 flag = "MUTED" if rig.muted else pedals
                 beat = f"♪ {rig.backing.describe_status()}  " if rig.backing.active or rig.backing.paused else ""
-                if rig.looper.state != "empty":
+                if rig.drone.on:
+                    beat += f"drone {rig.drone.name()}  "
+                if rig.looper.state != "empty" or rig.looper.catch:
                     beat += rig.looper.describe() + "  "
                 status = (f"\r[{PRESETS[rig.current][0]:<12}] {beat}in{rig.input_channel + 1} {meter(rig.in_peak)} "
                           f"out {meter(rig.out_peak)} trim {rig.input_trim_db:+.0f}dB vol {rig.master_db:+.0f}dB "

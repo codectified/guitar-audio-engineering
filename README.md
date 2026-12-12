@@ -32,7 +32,7 @@ rig's window is focused.
 
 | Key | What it does |
 | --- | --- |
-| `1`–`9`, `d`, `o`, `f`, `0` | presets (`o` = octave fuzz, `f` = The Pillows: Fender into a RAT, `0` = clean) |
+| `1`–`9`, `d`, `o`, `f`, `0` | presets (`o` = octave fuzz, `f` = The Pillows: Fender into a RAT, `0` = clean). The menu (`h`) shows them on a tone map, clean to fuzz and bright to warm, each point labelled with its key |
 | `[` / `]` | input trim (more = more drive) |
 | `-` / `+` | master volume |
 | `m` | mute (hit this if it ever howls) |
@@ -46,12 +46,15 @@ rig's window is focused.
 | `,` / `.` | tempo -/+ 5 BPM |
 | `k` / `l` | 12-bar blues bass line on/off / bass key (E A G C D) |
 | `;` / `'` | backing volume |
+| `y` / `Y` | drone on/off (root, fifth and octave, like a tanpura) / up a semitone: D, D#, E … |
 | `p` | song backing: drums + bass + chords (Comfortably Numb outro solo, Bm, 63 BPM) / off |
 | space | looper (drums on): a bar of count-in clicks, then records 4 bars and loops them; the status line shows `bar 2/4 beat 3`. Space again: a count-in just before the loop comes round to bar 1, then one pass recorded on top while the loop keeps going. Space during a count-in/take cancels it. Drums off: record → play → overdub … A USB footswitch that types space/Enter works |
-| `v` / `V` | loop length +/- 1 bar (1–12, then manual) |
+| `i` | catch looper on/off: no record button. The first sound you make (a tap on the body, a note) starts a 2-bar loop on the tempo (or on the drums' bar line), and every sound after it loops where you played it. `i` or space stops catching and the loop keeps playing; `z` takes off the last sound; `c` starts over |
+| `v` / `V` | loop length +/- 1 bar (1–12, then manual; in catch mode 1–12 for the next loop) |
 | `a` | stop / play the beat: drums, bass and loop stop together; press again and they all come back from bar 1, in sync. **Shift+A** stops/plays just the loop |
 | `z` / `c` | looper: undo last layer / clear |
 | `j` | save the loop to `Music/Guitar Rig Loops`: `… loop.wav` (one pass of the guitar, cut on the bar lines, loops seamlessly) and `… jam.wav` (the loop with the drums/bass it was recorded over, 2+ minutes, to play along to anywhere). 48 kHz / 24-bit |
+| `I` (shift) | swap the guitar input channel |
 | `x` / `q` | restart / quit |
 
 ## Quick start (Mac)
